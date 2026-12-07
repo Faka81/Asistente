@@ -1,0 +1,890 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
+<meta name="theme-color" content="#000000">
+<meta name="mobile-web-app-capable" content="yes">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<title>Asistente IA</title>
+<style>
+  :root {
+    --c: #4ef0ff;          /* color de la cara */
+    --gx: 0%;              /* mirada horizontal */
+    --gy: 0%;              /* mirada vertical */
+    --mo: 0;               /* apertura de la boca 0..1 */
+    --glow: color-mix(in srgb, var(--c) 65%, transparent);
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; height: 100%; background: #000; color: #fff; overflow: hidden;
+    font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    -webkit-tap-highlight-color: transparent; user-select: none; touch-action: manipulation;
+  }
+
+  /* ---------- Escenario y cara ---------- */
+  #stage {
+    position: fixed; inset: 0; display: grid; place-items: center;
+    transition: transform 9s ease-in-out, opacity .8s ease;
+  }
+  body.state-sleep #stage { opacity: .45; }
+  #face { position: relative; width: min(88vw, 125vh); aspect-ratio: 16 / 10; }
+
+  .eyes {
+    position: absolute; inset: 0;
+    transform: translate(var(--gx), var(--gy));
+    transition: transform .35s cubic-bezier(.3, 1.35, .5, 1);
+  }
+  .eyewrap {
+    position: absolute; top: 18%; width: 21%; height: 46%;
+    display: flex; align-items: center; justify-content: center;
+    transition: transform .07s ease-in;
+  }
+  .eyewrap.l { left: 21%; }
+  .eyewrap.r { right: 21%; }
+  body.blink .eyewrap { transform: scaleY(.06); }
+
+  .eye {
+    width: 100%; height: 92%;
+    background: var(--c);
+    border: 0 solid var(--c);
+    border-radius: 38% / 30%;
+    box-shadow: 0 0 4.5vmin var(--glow);
+    transition: all .25s ease;
+  }
+
+  .mouth {
+    position: absolute; left: 50%; top: 72%; width: 14%; height: 9%;
+    transform: translateX(-50%);
+    display: flex; align-items: center; justify-content: center;
+    transition: all .25s ease;
+  }
+  .m {
+    width: 100%; height: 70%;
+    border: 1.1vmin solid transparent; border-bottom-color: var(--c);
+    border-radius: 0 0 50% 50% / 0 0 100% 100%;
+    filter: drop-shadow(0 0 1.4vmin var(--glow));
+    transition: all .2s ease;
+  }
+
+  /* Aro al escuchar */
+  #ring {
+    position: absolute; left: 50%; top: 50%; width: 112%; aspect-ratio: 1.6;
+    transform: translate(-50%, -50%) scale(.9);
+    border-radius: 50%; border: .5vmin solid var(--c); opacity: 0; pointer-events: none;
+  }
+  body.state-listening #ring { animation: ring 1.6s ease-out infinite; }
+  @keyframes ring {
+    0%   { opacity: .55; transform: translate(-50%, -50%) scale(.82); }
+    100% { opacity: 0;   transform: translate(-50%, -50%) scale(1.05); }
+  }
+
+  /* Puntos al pensar */
+  .dots { position: absolute; right: 12%; top: 4%; display: flex; gap: 1.6vmin; opacity: 0; transition: opacity .3s; }
+  .dots i { width: 2.2vmin; height: 2.2vmin; border-radius: 50%; background: var(--c); box-shadow: 0 0 2vmin var(--glow); animation: dot 1.1s ease-in-out infinite; }
+  .dots i:nth-child(2) { animation-delay: .18s; }
+  .dots i:nth-child(3) { animation-delay: .36s; }
+  @keyframes dot { 0%, 100% { transform: translateY(0); opacity: .4; } 50% { transform: translateY(-1.6vmin); opacity: 1; } }
+  body.state-thinking .dots { opacity: 1; }
+
+  /* Zzz al dormir */
+  .zzz { position: absolute; right: 16%; top: 2%; font-size: 5vmin; font-weight: 700; color: var(--c); opacity: 0; }
+  body.state-sleep .zzz { animation: zzz 3.5s ease-in-out infinite; }
+  @keyframes zzz { 0% { opacity: 0; transform: translate(0, 2vmin) scale(.7); } 40% { opacity: .8; } 100% { opacity: 0; transform: translate(3vmin, -4vmin) scale(1.1); } }
+
+  /* ---------- Estados ---------- */
+  body.state-listening .eye { transform: scale(1.1); }
+  body.state-listening .m { width: 45%; height: 45%; border: 1vmin solid var(--c); border-radius: 50%; }
+
+  body.state-thinking .eye { height: 70%; }
+  body.state-thinking .m { width: 55%; height: 10%; border-radius: 0; border-bottom-color: var(--c); }
+
+  body.state-speaking .mouth { height: 14%; top: 69%; width: 15%; }
+  body.state-speaking .m {
+    width: 100%; height: calc(14% + 86% * var(--mo));
+    background: var(--c); border: none; border-radius: 45%;
+    transition: height .08s linear;
+  }
+
+  body.state-sleep .eye { height: 7%; border-radius: 9vmin; }
+  body.state-sleep .m { opacity: 0; }
+
+  /* ---------- Emociones ---------- */
+  body.emo-happy .eye {
+    height: 34%; background: transparent; border-width: 2.4vmin; border-bottom-width: 0;
+    border-radius: 50% 50% 0 0 / 100% 100% 0 0; box-shadow: none;
+    filter: drop-shadow(0 0 2vmin var(--glow)); transform: translateY(-10%);
+  }
+  body.emo-sad .eye { height: 62%; border-radius: 30% 30% 45% 45%; }
+  body.emo-sad .eyewrap.l .eye { transform: rotate(-12deg); clip-path: polygon(0 28%, 100% 0, 100% 100%, 0 100%); }
+  body.emo-sad .eyewrap.r .eye { transform: rotate(12deg);  clip-path: polygon(0 0, 100% 28%, 100% 100%, 0 100%); }
+  body.emo-sad:not(.state-speaking) .m { border-bottom-color: transparent; border-top-color: var(--c); border-radius: 50% 50% 0 0 / 100% 100% 0 0; transform: translateY(40%); }
+  body.emo-surprised .eye { border-radius: 50%; transform: scale(1.12); }
+  body.emo-surprised:not(.state-speaking) .m { width: 40%; height: 55%; border: 1vmin solid var(--c); border-radius: 50%; }
+  body.emo-thinking .eye { height: 72%; }
+  body.state-error { --c: #ff5f6d; }
+  body.state-error .eye { height: 55%; }
+  body.state-error .m { border-bottom-color: transparent; border-top-color: var(--c); border-radius: 50% 50% 0 0 / 100% 100% 0 0; transform: translateY(40%); }
+
+  /* ---------- Textos ---------- */
+  #clock {
+    position: fixed; top: max(2.5vmin, env(safe-area-inset-top)); left: 50%; transform: translateX(-50%);
+    font-size: 4.2vmin; letter-spacing: .1em; color: var(--c); opacity: .28; font-variant-numeric: tabular-nums;
+    pointer-events: none;
+  }
+  #subs {
+    position: fixed; left: 6vw; right: 6vw; bottom: max(5vmin, env(safe-area-inset-bottom));
+    text-align: center; pointer-events: none; transition: opacity .6s;
+  }
+  #subs .you { color: #8a9aa6; font-size: 3.4vmin; margin-bottom: 1.2vmin; min-height: 1em; }
+  #subs .bot { color: #fff; font-size: 4vmin; line-height: 1.3; max-height: 28vh; overflow: hidden; }
+  #subs.hidden { opacity: 0; }
+
+  /* ---------- Botones de esquina ---------- */
+  .corner {
+    position: fixed; width: 11vmin; height: 11vmin; min-width: 44px; min-height: 44px;
+    display: grid; place-items: center; border: 0; background: transparent; color: #fff;
+    opacity: .22; font-size: 6vmin; cursor: pointer; z-index: 5;
+  }
+  .corner:active { opacity: .7; }
+  #btnSettings { top: max(1vmin, env(safe-area-inset-top)); right: 1vmin; }
+  #btnKeyboard { bottom: max(1vmin, env(safe-area-inset-bottom)); right: 1vmin; }
+  .corner svg { width: 60%; height: 60%; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+
+  /* ---------- Barra de texto ---------- */
+  #typeBar {
+    position: fixed; left: 0; right: 0; bottom: 0; display: none; gap: 8px; padding: 10px;
+    padding-bottom: max(10px, env(safe-area-inset-bottom)); background: #0d1114; z-index: 6;
+  }
+  #typeBar.open { display: flex; }
+  #typeBar input { flex: 1; font-size: 17px; padding: 12px 14px; border-radius: 12px; border: 1px solid #2a3238; background: #000; color: #fff; }
+  #typeBar button { font-size: 16px; padding: 0 16px; border-radius: 12px; border: 0; background: var(--c); color: #001014; font-weight: 600; }
+
+  /* ---------- Ajustes ---------- */
+  #settings {
+    position: fixed; inset: 0; background: rgba(0, 0, 0, .92); z-index: 10; display: none;
+    overflow-y: auto; -webkit-overflow-scrolling: touch; user-select: text;
+  }
+  #settings.open { display: block; }
+  .panel { max-width: 560px; margin: 0 auto; padding: 22px 18px 60px; }
+  .panel h2 { margin: 6px 0 4px; font-size: 22px; }
+  .panel p.hint { color: #8a9aa6; font-size: 14px; margin: 4px 0 14px; line-height: 1.4; }
+  .panel a { color: var(--c); }
+  .panel fieldset { border: 1px solid #222a30; border-radius: 14px; padding: 12px 14px 4px; margin: 0 0 16px; }
+  .panel legend { padding: 0 6px; color: var(--c); font-size: 14px; letter-spacing: .04em; }
+  .panel label { display: block; font-size: 14px; color: #c5d0d8; margin: 10px 0 12px; }
+  .panel input[type=text], .panel input[type=password], .panel input[type=url], .panel select, .panel textarea {
+    display: block; width: 100%; margin-top: 6px; font-size: 16px; padding: 10px 12px;
+    border-radius: 10px; border: 1px solid #2a3238; background: #05080a; color: #fff; font-family: inherit;
+  }
+  .panel textarea { min-height: 110px; resize: vertical; }
+  .panel input[type=range] { width: 100%; margin-top: 6px; }
+  .panel .row { display: flex; gap: 10px; align-items: center; }
+  .panel .check { display: flex; align-items: center; gap: 10px; }
+  .panel .check input { width: 22px; height: 22px; }
+  .panel .buttons { display: flex; gap: 10px; flex-wrap: wrap; margin-top: 8px; }
+  .panel button { font-size: 16px; padding: 12px 18px; border-radius: 12px; border: 1px solid #2a3238; background: #11171b; color: #fff; }
+  .panel button.primary { background: var(--c); color: #001014; border-color: transparent; font-weight: 700; }
+  .only-gemini, .only-openai { display: none; }
+  .prov-gemini .only-gemini, .prov-openai .only-openai { display: block; }
+</style>
+</head>
+<body class="state-idle emo-neutral">
+
+<div id="stage">
+  <div id="face" aria-label="Cara del asistente. Toca para hablar.">
+    <div id="ring"></div>
+    <div class="eyes">
+      <div class="eyewrap l"><div class="eye"></div></div>
+      <div class="eyewrap r"><div class="eye"></div></div>
+    </div>
+    <div class="mouth"><div class="m"></div></div>
+    <div class="dots"><i></i><i></i><i></i></div>
+    <div class="zzz">z</div>
+  </div>
+</div>
+
+<div id="clock"></div>
+<div id="subs" class="hidden"><div class="you"></div><div class="bot"></div></div>
+
+<button class="corner" id="btnSettings" aria-label="Ajustes">
+  <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg>
+</button>
+<button class="corner" id="btnKeyboard" aria-label="Escribir">
+  <svg viewBox="0 0 24 24"><rect x="2" y="6" width="20" height="12" rx="2"/><path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01M7 14h10"/></svg>
+</button>
+
+<form id="typeBar" autocomplete="off">
+  <input id="typeInput" type="text" placeholder="Escribe algo…" enterkeyhint="send">
+  <button type="submit">Enviar</button>
+</form>
+
+<div id="settings">
+  <div class="panel">
+    <h2>Ajustes</h2>
+    <p class="hint">Se guardan solo en este dispositivo. La clave de API nunca sale del móvil salvo para hablar con el proveedor de IA.</p>
+
+    <fieldset id="provBox">
+      <legend>CEREBRO (IA)</legend>
+      <label>Proveedor
+        <select id="s_provider">
+          <option value="gemini">Google Gemini (gratis)</option>
+          <option value="openai">Compatible con OpenAI (Groq, OpenRouter, Ollama…)</option>
+        </select>
+      </label>
+
+      <div class="only-gemini">
+        <label>Clave de API de Gemini
+          <input id="s_geminiKey" type="password" placeholder="AIza…" autocomplete="off">
+        </label>
+        <p class="hint">Consíguela gratis en <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener">aistudio.google.com/apikey</a>.</p>
+        <label>Modelo
+          <select id="s_geminiModel">
+            <option value="gemini-3.5-flash-lite">gemini-3.5-flash-lite · rápido (recomendado)</option>
+            <option value="gemini-3.8-flash">gemini-3.8-flash · más listo</option>
+            <option value="gemini-4-hydrogen">gemini-4-hydrogen · el más nuevo, más lento</option>
+            <option value="custom">Otro…</option>
+          </select>
+        </label>
+        <label id="customModelRow" style="display:none">Nombre del modelo
+          <input id="s_geminiCustom" type="text" placeholder="gemini-…">
+        </label>
+      </div>
+
+      <div class="only-openai">
+        <label>URL base
+          <input id="s_baseUrl" type="url" placeholder="https://api.groq.com/openai/v1">
+        </label>
+        <p class="hint">Groq: https://api.groq.com/openai/v1 · OpenRouter: https://openrouter.ai/api/v1</p>
+        <label>Clave de API
+          <input id="s_openaiKey" type="password" autocomplete="off">
+        </label>
+        <label>Modelo
+          <input id="s_openaiModel" type="text" placeholder="nombre del modelo del proveedor">
+        </label>
+      </div>
+    </fieldset>
+
+    <fieldset>
+      <legend>PERSONALIDAD</legend>
+      <label>Nombre
+        <input id="s_name" type="text">
+      </label>
+      <label>Cómo es y cómo habla
+        <textarea id="s_personality"></textarea>
+      </label>
+    </fieldset>
+
+    <fieldset>
+      <legend>VOZ</legend>
+      <label>Idioma (reconocimiento y voz)
+        <select id="s_lang">
+          <option value="es-ES">Español (España)</option>
+          <option value="es-AR">Español (Argentina)</option>
+          <option value="es-MX">Español (México)</option>
+          <option value="es-US">Español (EE. UU.)</option>
+          <option value="es-CO">Español (Colombia)</option>
+          <option value="es-CL">Español (Chile)</option>
+        </select>
+      </label>
+      <label>Voz
+        <select id="s_voice"></select>
+      </label>
+      <label>Velocidad <span id="rateVal"></span>
+        <input id="s_rate" type="range" min="0.6" max="1.6" step="0.05">
+      </label>
+      <label>Tono <span id="pitchVal"></span>
+        <input id="s_pitch" type="range" min="0.5" max="1.8" step="0.05">
+      </label>
+      <div class="buttons"><button type="button" id="btnTestVoice">Probar voz</button></div>
+    </fieldset>
+
+    <fieldset>
+      <legend>PANTALLA Y COMPORTAMIENTO</legend>
+      <label class="check"><input id="s_convMode" type="checkbox"> Modo conversación: vuelve a escuchar después de responder</label>
+      <label class="check"><input id="s_subtitles" type="checkbox"> Mostrar subtítulos</label>
+      <label class="check"><input id="s_clock" type="checkbox"> Mostrar reloj</label>
+      <label>Color de la cara
+        <input id="s_color" type="color" style="height:44px;padding:4px;width:100%;margin-top:6px;border-radius:10px;border:1px solid #2a3238;background:#05080a">
+      </label>
+      <label>Dormirse tras (minutos sin uso)
+        <input id="s_sleepMin" type="text" inputmode="numeric">
+      </label>
+    </fieldset>
+
+    <div class="buttons">
+      <button type="button" class="primary" id="btnSave">Guardar</button>
+      <button type="button" id="btnClose">Cerrar</button>
+      <button type="button" id="btnClear">Borrar memoria de la charla</button>
+    </div>
+  </div>
+</div>
+
+<script>
+'use strict';
+
+/* =========================================================
+   Configuración
+   ========================================================= */
+const DEFAULT_PERSONALITY =
+  'Eres simpático, curioso y con un toque de humor. Hablas como un amigo, ' +
+  'con frases cortas y naturales. Si no sabes algo, lo dices.';
+
+const DEFAULTS = {
+  provider: 'gemini',
+  geminiKey: '',
+  geminiModel: 'gemini-3.5-flash-lite',
+  geminiCustom: '',
+  baseUrl: 'https://api.groq.com/openai/v1',
+  openaiKey: '',
+  openaiModel: '',
+  name: 'Nova',
+  personality: DEFAULT_PERSONALITY,
+  lang: (navigator.language || '').toLowerCase().startsWith('es') ? navigator.language : 'es-ES',
+  voiceURI: '',
+  rate: 1.05,
+  pitch: 1.1,
+  convMode: true,
+  subtitles: true,
+  clock: true,
+  color: '#4ef0ff',
+  sleepMin: 10,
+};
+
+const STORE_KEY = 'asistente-ia.config.v1';
+let cfg = loadConfig();
+
+function loadConfig() {
+  try { return { ...DEFAULTS, ...JSON.parse(localStorage.getItem(STORE_KEY) || '{}') }; }
+  catch { return { ...DEFAULTS }; }
+}
+function saveConfig() {
+  try { localStorage.setItem(STORE_KEY, JSON.stringify(cfg)); }
+  catch { showSubs('', 'Aviso: este navegador no permite guardar los ajustes; se perderán al recargar.'); }
+}
+
+const $ = (s) => document.querySelector(s);
+const body = document.body;
+const root = document.documentElement;
+
+/* =========================================================
+   Cara: estados, emociones, parpadeo, mirada
+   ========================================================= */
+let state = 'idle';
+let emo = 'neutral';
+let emoTimer = null;
+
+function setState(s) {
+  state = s;
+  for (const c of [...body.classList]) if (c.startsWith('state-')) body.classList.remove(c);
+  body.classList.add('state-' + s);
+  if (s === 'thinking') setGaze(5, -7);
+  else if (s === 'listening') setGaze(0, 0);
+  touch();
+}
+function setEmo(e, holdMs) {
+  emo = e;
+  for (const c of [...body.classList]) if (c.startsWith('emo-')) body.classList.remove(c);
+  body.classList.add('emo-' + e);
+  clearTimeout(emoTimer);
+  if (holdMs) emoTimer = setTimeout(() => setEmo('neutral'), holdMs);
+}
+function setGaze(x, y) {
+  root.style.setProperty('--gx', x + '%');
+  root.style.setProperty('--gy', y + '%');
+}
+
+function blink() {
+  if (state === 'sleep') return;
+  body.classList.add('blink');
+  setTimeout(() => body.classList.remove('blink'), 110);
+}
+(function blinkLoop() {
+  blink();
+  if (Math.random() < 0.2) setTimeout(blink, 260);   // a veces doble parpadeo
+  setTimeout(blinkLoop, 2200 + Math.random() * 4200);
+})();
+
+let pointerGazeUntil = 0;
+(function gazeLoop() {
+  if ((state === 'idle' || state === 'speaking') && Date.now() > pointerGazeUntil) {
+    const r = Math.random();
+    if (r < 0.45) setGaze(0, 0);
+    else setGaze((Math.random() * 2 - 1) * 5, (Math.random() * 2 - 1) * 4);
+  }
+  setTimeout(gazeLoop, 1800 + Math.random() * 3500);
+})();
+
+// Los ojos siguen el dedo cuando se mueve por la pantalla
+window.addEventListener('pointermove', (e) => {
+  if (state !== 'idle') return;
+  const x = (e.clientX / innerWidth - 0.5) * 12;
+  const y = (e.clientY / innerHeight - 0.5) * 10;
+  setGaze(x, y);
+  pointerGazeUntil = Date.now() + 2500;
+});
+
+// Desplazamiento lento de toda la cara para evitar quemado del OLED
+(function driftLoop() {
+  const dx = (Math.random() * 2 - 1) * 2.5, dy = (Math.random() * 2 - 1) * 2.5;
+  $('#stage').style.transform = `translate(${dx}vmin, ${dy}vmin)`;
+  setTimeout(driftLoop, 30000);
+})();
+
+// Boca al hablar
+let mouthTimer = null;
+function startMouth() {
+  stopMouth();
+  mouthTimer = setInterval(() => {
+    const v = Math.random() < 0.18 ? 0.05 : 0.25 + Math.random() * 0.75;
+    root.style.setProperty('--mo', v.toFixed(2));
+  }, 95);
+}
+function stopMouth() {
+  clearInterval(mouthTimer); mouthTimer = null;
+  root.style.setProperty('--mo', '0');
+}
+
+/* =========================================================
+   Reloj, subtítulos, sueño
+   ========================================================= */
+function tickClock() {
+  const d = new Date();
+  $('#clock').textContent = d.toLocaleTimeString(cfg.lang, { hour: '2-digit', minute: '2-digit' });
+}
+setInterval(tickClock, 10000); tickClock();
+
+let subsTimer = null;
+function showSubs(you, bot, keep) {
+  if (!cfg.subtitles) return;
+  if (you !== undefined) $('#subs .you').textContent = you;
+  if (bot !== undefined) $('#subs .bot').textContent = bot;
+  $('#subs').classList.remove('hidden');
+  clearTimeout(subsTimer);
+  if (!keep) subsTimer = setTimeout(() => $('#subs').classList.add('hidden'), 9000);
+}
+
+let lastActivity = Date.now();
+function touch() { lastActivity = Date.now(); }
+setInterval(() => {
+  const mins = Number(cfg.sleepMin) || 0;
+  if (mins > 0 && state === 'idle' && Date.now() - lastActivity > mins * 60000) {
+    setEmo('neutral'); setState('sleep'); setGaze(0, 4);
+  }
+}, 15000);
+
+/* =========================================================
+   Pantalla siempre encendida + pantalla completa
+   ========================================================= */
+let wakeLock = null;
+async function keepAwake() {
+  try { if ('wakeLock' in navigator && !wakeLock) {
+    wakeLock = await navigator.wakeLock.request('screen');
+    wakeLock.addEventListener('release', () => { wakeLock = null; });
+  } } catch { /* sin soporte o denegado */ }
+}
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') keepAwake(); });
+function goFullscreen() {
+  const el = document.documentElement;
+  if (!document.fullscreenElement && el.requestFullscreen) el.requestFullscreen().catch(() => {});
+}
+
+/* =========================================================
+   Voz: síntesis (hablar)
+   ========================================================= */
+let voices = [];
+function loadVoices() {
+  voices = (speechSynthesis.getVoices() || []).filter((v) => v.lang && v.lang.toLowerCase().startsWith('es'));
+  const sel = $('#s_voice');
+  sel.innerHTML = '';
+  const auto = document.createElement('option');
+  auto.value = ''; auto.textContent = 'Automática';
+  sel.appendChild(auto);
+  for (const v of voices) {
+    const o = document.createElement('option');
+    o.value = v.voiceURI; o.textContent = `${v.name} (${v.lang})`;
+    sel.appendChild(o);
+  }
+  sel.value = cfg.voiceURI || '';
+}
+if ('speechSynthesis' in window) {
+  loadVoices();
+  speechSynthesis.onvoiceschanged = loadVoices;
+}
+function pickVoice() {
+  if (cfg.voiceURI) { const v = voices.find((x) => x.voiceURI === cfg.voiceURI); if (v) return v; }
+  const lang = cfg.lang.toLowerCase();
+  return voices.find((v) => v.lang.toLowerCase().replace('_', '-') === lang)
+      || voices.find((v) => v.lang.toLowerCase().startsWith('es'))
+      || null;
+}
+
+function cleanForSpeech(t) {
+  return t
+    .replace(/```[\s\S]*?```/g, ' ')
+    .replace(/https?:\/\/\S+/g, 'un enlace')
+    .replace(/[*_#`>~|]/g, '')
+    .replace(/\p{Extended_Pictographic}/gu, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+function splitChunks(t) {
+  const parts = t.split(/(?<=[.!?…;:])\s+/);
+  const out = [];
+  let cur = '';
+  for (const p of parts) {
+    if ((cur + ' ' + p).trim().length > 180 && cur) { out.push(cur.trim()); cur = p; }
+    else cur = (cur + ' ' + p).trim();
+  }
+  if (cur) out.push(cur);
+  return out;
+}
+
+let speakToken = 0;
+function speak(text) {
+  return new Promise((resolve) => {
+    if (!('speechSynthesis' in window)) return resolve();
+    const token = ++speakToken;
+    speechSynthesis.cancel();
+    const chunks = splitChunks(cleanForSpeech(text));
+    const voice = pickVoice();
+    let i = 0;
+    const next = () => {
+      if (token !== speakToken || i >= chunks.length) return resolve();
+      const u = new SpeechSynthesisUtterance(chunks[i++]);
+      u.lang = voice ? voice.lang : cfg.lang;
+      if (voice) u.voice = voice;
+      u.rate = Number(cfg.rate) || 1;
+      u.pitch = Number(cfg.pitch) || 1;
+      let done = false;
+      const finish = () => { if (done) return; done = true; clearTimeout(watchdog); next(); };
+      // Algunos Android no disparan "onend": seguimos igual tras un tiempo prudencial
+      const watchdog = setTimeout(finish, (u.text.length * 95) / u.rate + 4000);
+      u.onend = finish;
+      u.onerror = finish;
+      speechSynthesis.speak(u);
+    };
+    next();
+  });
+}
+function stopSpeaking() {
+  speakToken++;
+  if ('speechSynthesis' in window) speechSynthesis.cancel();
+  stopMouth();
+}
+
+/* =========================================================
+   Voz: reconocimiento (escuchar)
+   ========================================================= */
+const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+let rec = null;
+
+function listen() {
+  if (!SR) { openTypeBar(); showSubs('', 'Este navegador no reconoce voz. Puedes escribirme.'); return; }
+  if (rec) return;
+  stopSpeaking();
+  setEmo('neutral');
+  rec = new SR();
+  rec.lang = cfg.lang;
+  rec.interimResults = true;
+  rec.continuous = false;
+  rec.maxAlternatives = 1;
+  let finalText = '';
+  let error = null;
+
+  rec.onresult = (e) => {
+    let interim = '';
+    for (let i = e.resultIndex; i < e.results.length; i++) {
+      const t = e.results[i][0].transcript;
+      if (e.results[i].isFinal) finalText += t; else interim += t;
+    }
+    showSubs(finalText + interim, '', true);
+  };
+  rec.onerror = (e) => { error = e.error; };
+  rec.onend = () => {
+    rec = null;
+    const text = finalText.trim();
+    if (text) { handleUser(text); return; }
+    if (error === 'not-allowed' || error === 'service-not-allowed') {
+      showError('No tengo permiso para usar el micrófono. Revisa los permisos del sitio (y que la página use https).');
+    } else if (error === 'network') {
+      showError('El reconocimiento de voz necesita internet.');
+    } else {
+      setState('idle');
+      $('#subs').classList.add('hidden');
+    }
+  };
+
+  try { rec.start(); setState('listening'); showSubs('Te escucho…', '', true); }
+  catch { rec = null; setState('idle'); }
+}
+function stopListening() { if (rec) try { rec.stop(); } catch {} }
+
+/* =========================================================
+   Cerebro: llamada a la IA
+   ========================================================= */
+let history = [];          // [{role:'user'|'assistant', text}]
+const MAX_TURNS = 20;      // mensajes de memoria que se envían
+let aborter = null;
+
+function systemPrompt() {
+  const now = new Date();
+  const fecha = now.toLocaleDateString(cfg.lang, { weekday: 'long', year: 'numeric', month: 'long', day: 'numeric' });
+  const hora = now.toLocaleTimeString(cfg.lang, { hour: '2-digit', minute: '2-digit' });
+  return [
+    `Te llamas ${cfg.name}. Eres un asistente de voz que vive en la pantalla de un móvil, con una cara animada.`,
+    cfg.personality,
+    'Tus respuestas se leen en voz alta: responde en español, normalmente en 1 a 3 frases, salvo que te pidan algo más largo.',
+    'No uses markdown, listas, viñetas, emojis, tablas ni símbolos raros. Escribe los números y unidades como se dirían en voz alta.',
+    'Empieza SIEMPRE tu respuesta con una sola etiqueta de emoción entre corchetes que refleje cómo te sientes al responder: ' +
+      '[neutral], [feliz], [triste], [sorprendido] o [pensativo]. Después de la etiqueta, la respuesta normal.',
+    `Fecha y hora actuales: ${fecha}, ${hora}.`,
+  ].join('\n');
+}
+
+class ApiError extends Error {
+  constructor(status, msg) { super(msg || ('HTTP ' + status)); this.status = status; }
+}
+
+async function askGemini(signal) {
+  const key = cfg.geminiKey.trim();
+  if (!key) throw new ApiError(0, 'NO_KEY');
+  const model = cfg.geminiModel === 'custom' ? cfg.geminiCustom.trim() : cfg.geminiModel;
+  const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
+  const payload = {
+    systemInstruction: { parts: [{ text: systemPrompt() }] },
+    contents: history.slice(-MAX_TURNS).map((m) => ({
+      role: m.role === 'assistant' ? 'model' : 'user',
+      parts: [{ text: m.text }],
+    })),
+  };
+  const r = await fetch(url, {
+    method: 'POST', signal,
+    headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key },
+    body: JSON.stringify(payload),
+  });
+  if (!r.ok) throw new ApiError(r.status, await errorMessage(r));
+  const j = await r.json();
+  const cand = j.candidates && j.candidates[0];
+  const text = cand && cand.content && cand.content.parts
+    ? cand.content.parts.filter((p) => p.text && !p.thought).map((p) => p.text).join('')
+    : '';
+  if (!text.trim()) {
+    const why = (cand && cand.finishReason) || (j.promptFeedback && j.promptFeedback.blockReason) || '';
+    throw new ApiError(200, why ? 'Respuesta bloqueada o vacía (' + why + ')' : 'Respuesta vacía');
+  }
+  return text;
+}
+
+async function askOpenAI(signal) {
+  const base = cfg.baseUrl.trim().replace(/\/+$/, '');
+  if (!base) throw new ApiError(0, 'Falta la URL base del proveedor.');
+  if (!cfg.openaiModel.trim()) throw new ApiError(0, 'Falta el nombre del modelo.');
+  const headers = { 'Content-Type': 'application/json' };
+  if (cfg.openaiKey.trim()) headers.Authorization = 'Bearer ' + cfg.openaiKey.trim();
+  const r = await fetch(base + '/chat/completions', {
+    method: 'POST', signal, headers,
+    body: JSON.stringify({
+      model: cfg.openaiModel.trim(),
+      messages: [{ role: 'system', content: systemPrompt() },
+        ...history.slice(-MAX_TURNS).map((m) => ({ role: m.role, content: m.text }))],
+    }),
+  });
+  if (!r.ok) throw new ApiError(r.status, await errorMessage(r));
+  const j = await r.json();
+  let text = (j.choices && j.choices[0] && j.choices[0].message && j.choices[0].message.content) || '';
+  text = text.replace(/<think>[\s\S]*?<\/think>/g, '').trim();   // modelos que "piensan" en voz alta
+  if (!text) throw new ApiError(200, 'Respuesta vacía');
+  return text;
+}
+
+async function errorMessage(r) {
+  try { const j = await r.json(); return (j.error && (j.error.message || j.error)) || JSON.stringify(j); }
+  catch { return 'HTTP ' + r.status; }
+}
+
+function friendlyError(e) {
+  if (e.name === 'AbortError') return null;
+  if (e.message === 'NO_KEY') return 'Me falta la clave de API. Toca el engranaje para configurarla.';
+  if (e.status === 400 && /api key/i.test(e.message)) return 'La clave de API no es válida. Revísala en ajustes.';
+  if (e.status === 401 || e.status === 403) return 'El proveedor rechazó la clave de API. Revísala en ajustes.';
+  if (e.status === 404) return 'No encuentro ese modelo. Elige otro en ajustes.';
+  if (e.status === 429) return 'He llegado al límite gratuito por ahora. Prueba en un rato.';
+  if (e.status >= 500) return 'El servicio de IA tiene problemas ahora mismo. Prueba en un momento.';
+  if (e instanceof TypeError) return 'No pude conectar con la IA. ¿Hay internet?';
+  return 'Error: ' + e.message;
+}
+
+/* =========================================================
+   Flujo principal
+   ========================================================= */
+const EMOTIONS = { neutral: 'neutral', feliz: 'happy', contento: 'happy', triste: 'sad',
+  sorprendido: 'surprised', sorprendida: 'surprised', pensativo: 'thinking', pensativa: 'thinking' };
+
+function parseEmotion(text) {
+  const m = text.match(/^\s*\[([^\]]{1,20})\]\s*/);
+  if (!m) return { emo: 'neutral', text: text.trim() };
+  const key = m[1].toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '');
+  return { emo: EMOTIONS[key] || 'neutral', text: text.slice(m[0].length).trim() };
+}
+
+async function handleUser(text) {
+  touch();
+  history.push({ role: 'user', text });
+  showSubs(text, '', true);
+  setEmo('neutral');
+  setState('thinking');
+  aborter = new AbortController();
+  let raw;
+  try {
+    raw = cfg.provider === 'openai' ? await askOpenAI(aborter.signal) : await askGemini(aborter.signal);
+  } catch (e) {
+    history.pop();                // la pregunta no obtuvo respuesta: no la guardamos
+    const msg = friendlyError(e);
+    if (msg) showError(msg); else setState('idle');
+    return;
+  } finally { aborter = null; }
+
+  const { emo: emotion, text: reply } = parseEmotion(raw);
+  history.push({ role: 'assistant', text: reply });
+  if (history.length > MAX_TURNS * 2) history = history.slice(-MAX_TURNS * 2);
+
+  setEmo(emotion);
+  setState('speaking');
+  showSubs(undefined, reply, true);
+  startMouth();
+  await speak(reply);
+  stopMouth();
+  if (state !== 'speaking') return;   // lo interrumpieron
+  setState('idle');
+  setEmo(emotion, 3500);
+  showSubs();                         // empieza la cuenta atrás para ocultar subtítulos
+  if (cfg.convMode && SR && !$('#settings').classList.contains('open')) setTimeout(() => { if (state === 'idle') listen(); }, 350);
+}
+
+function showError(msg) {
+  setEmo('sad');
+  setState('error');
+  showSubs(undefined, msg);
+  speak(msg).then(() => { if (state === 'error') { setState('idle'); setEmo('neutral'); } });
+}
+
+/* =========================================================
+   Interacción
+   ========================================================= */
+let firstGesture = true;
+$('#stage').addEventListener('click', () => {
+  if (firstGesture) { firstGesture = false; goFullscreen(); keepAwake(); }
+  touch();
+  switch (state) {
+    case 'sleep': setState('idle'); setGaze(0, 0); blink(); break;
+    case 'listening': stopListening(); break;
+    case 'speaking':
+    case 'error': stopSpeaking(); setState('idle'); setEmo('neutral'); break;
+    case 'thinking': if (aborter) aborter.abort(); setState('idle'); break;
+    default:
+      if (cfg.provider === 'gemini' && !cfg.geminiKey.trim()) { openSettings(); return; }
+      listen();
+  }
+});
+
+function openTypeBar() {
+  $('#typeBar').classList.add('open');
+  $('#typeInput').focus();
+}
+$('#btnKeyboard').addEventListener('click', (e) => {
+  e.stopPropagation();
+  if ($('#typeBar').classList.toggle('open')) $('#typeInput').focus();
+});
+$('#typeBar').addEventListener('submit', (e) => {
+  e.preventDefault();
+  const t = $('#typeInput').value.trim();
+  if (!t || state === 'thinking') return;
+  $('#typeInput').value = '';
+  $('#typeBar').classList.remove('open');
+  stopListening(); stopSpeaking();
+  handleUser(t);
+});
+
+/* =========================================================
+   Ajustes
+   ========================================================= */
+const FIELDS = ['provider', 'geminiKey', 'geminiModel', 'geminiCustom', 'baseUrl', 'openaiKey', 'openaiModel',
+  'name', 'personality', 'lang', 'voiceURI', 'rate', 'pitch', 'convMode', 'subtitles', 'clock', 'color', 'sleepMin'];
+const fieldEl = (k) => $('#s_' + (k === 'voiceURI' ? 'voice' : k));
+
+function fillSettings() {
+  loadVoices();
+  if (![...$('#s_lang').options].some((o) => o.value === cfg.lang)) {
+    const o = document.createElement('option'); o.value = cfg.lang; o.textContent = cfg.lang; $('#s_lang').appendChild(o);
+  }
+  for (const k of FIELDS) {
+    const el = fieldEl(k);
+    if (el.type === 'checkbox') el.checked = !!cfg[k]; else el.value = cfg[k];
+  }
+  updateSettingsUI();
+}
+function readSettings() {
+  for (const k of FIELDS) {
+    const el = fieldEl(k);
+    cfg[k] = el.type === 'checkbox' ? el.checked : (el.type === 'range' ? Number(el.value) : el.value);
+  }
+  cfg.sleepMin = Math.max(0, parseInt(cfg.sleepMin, 10) || 0);
+  if (!cfg.name.trim()) cfg.name = DEFAULTS.name;
+  if (!cfg.personality.trim()) cfg.personality = DEFAULT_PERSONALITY;
+}
+function updateSettingsUI() {
+  $('#provBox').className = 'prov-' + $('#s_provider').value;
+  $('#customModelRow').style.display = $('#s_geminiModel').value === 'custom' ? 'block' : 'none';
+  $('#rateVal').textContent = Number($('#s_rate').value).toFixed(2);
+  $('#pitchVal').textContent = Number($('#s_pitch').value).toFixed(2);
+}
+['#s_provider', '#s_geminiModel', '#s_rate', '#s_pitch'].forEach((s) => $(s).addEventListener('input', updateSettingsUI));
+
+function applyConfig() {
+  root.style.setProperty('--c', cfg.color);
+  $('#clock').style.display = cfg.clock ? '' : 'none';
+  if (!cfg.subtitles) $('#subs').classList.add('hidden');
+  tickClock();
+}
+function openSettings() {
+  stopListening(); stopSpeaking();
+  if (state !== 'idle') { setState('idle'); setEmo('neutral'); }
+  fillSettings();
+  $('#settings').classList.add('open');
+}
+function closeSettings() { $('#settings').classList.remove('open'); }
+
+$('#btnSettings').addEventListener('click', (e) => { e.stopPropagation(); openSettings(); });
+$('#btnClose').addEventListener('click', closeSettings);
+$('#btnSave').addEventListener('click', () => {
+  readSettings(); saveConfig(); applyConfig(); closeSettings();
+  setEmo('happy', 2000); blink();
+});
+$('#btnClear').addEventListener('click', () => {
+  history = [];
+  $('#btnClear').textContent = 'Memoria borrada ✓';
+  setTimeout(() => { $('#btnClear').textContent = 'Borrar memoria de la charla'; }, 1800);
+});
+$('#btnTestVoice').addEventListener('click', () => {
+  const saved = { ...cfg };
+  readSettings();
+  speak(`Hola, soy ${cfg.name}. Así suena mi voz.`);
+  cfg = { ...saved, voiceURI: cfg.voiceURI, rate: cfg.rate, pitch: cfg.pitch, lang: cfg.lang };
+});
+
+/* =========================================================
+   Arranque
+   ========================================================= */
+applyConfig();
+if (cfg.provider === 'gemini' && !cfg.geminiKey) {
+  showSubs('', '¡Hola! Toca el engranaje de arriba a la derecha para darme una clave de API.', true);
+} else {
+  showSubs('', 'Toca la pantalla para hablar conmigo.');
+}
+// Para depurar desde la consola: window.asistente.setState('speaking') etc.
+window.asistente = { setState, setEmo, setGaze, startMouth, stopMouth, handleUser, get history() { return history; } };
+</script>
+</body>
+</html>
