@@ -103,6 +103,18 @@
     background: var(--c); opacity: 0; transition: opacity .4s; pointer-events: none;
   }
   #wakeDot.on { opacity: .35; }
+
+  /* Cámara: vídeo oculto (no se muestra, solo se analiza), flash y miniatura de la foto */
+  #camVideo { position: fixed; left: 0; top: 0; width: 2px; height: 2px; opacity: 0; pointer-events: none; }
+  #flash { position: fixed; inset: 0; background: #fff; opacity: 0; pointer-events: none; z-index: 4; }
+  #flash.go { animation: flash .55s ease-out; }
+  @keyframes flash { 0% { opacity: .75; } 100% { opacity: 0; } }
+  #shot {
+    position: fixed; left: 3vmin; bottom: 9vmin; width: 28vmin; border-radius: 2vmin;
+    border: .4vmin solid var(--c); opacity: 0; transition: opacity .4s; pointer-events: none; z-index: 4;
+    transform: scaleX(-1);   /* se muestra como un espejo, igual que un selfie */
+  }
+  #shot.show { opacity: .9; }
   body.state-listening .m { width: 45%; height: 45%; border: 1vmin solid var(--c); border-radius: 50%; }
 
   body.state-thinking .eye { height: 70%; }
@@ -215,6 +227,10 @@
 
 <div id="clock"></div>
 <div id="wakeDot" title="Escuchando su nombre"></div>
+<video id="camVideo" playsinline muted autoplay></video>
+<div id="flash"></div>
+<img id="shot" alt="">
+
 <div id="subs" class="hidden"><div class="you"></div><div class="bot"></div></div>
 
 <button class="corner" id="btnSettings" aria-label="Ajustes">
@@ -310,6 +326,16 @@
     </fieldset>
 
     <fieldset>
+      <legend>CÁMARA</legend>
+      <label class="check"><input id="s_camEnabled" type="checkbox"> Usar la cámara frontal</label>
+      <label class="check"><input id="s_camFollow" type="checkbox"> Seguirte con la mirada</label>
+      <label class="check"><input id="s_camWake" type="checkbox"> Despertarse al verte</label>
+      <label class="check"><input id="s_camWave" type="checkbox"> Responder a saludos y gestos con la mano</label>
+      <p class="hint">Para que mire algo, di «¿qué es esto?», «mira esto» o «lee esto» mientras se lo enseñas a la cámara.
+        El seguimiento y los gestos se procesan solo en el móvil; únicamente la foto de «¿qué es esto?» se envía a la IA.</p>
+    </fieldset>
+
+    <fieldset>
       <legend>PANTALLA Y COMPORTAMIENTO</legend>
       <label class="check"><input id="s_wakeWord" type="checkbox"> Activar con la voz: escucha de fondo y responde al oír su nombre</label>
       <label>Palabras de activación (separadas por comas; vacío = su nombre)
@@ -360,6 +386,10 @@ const DEFAULTS = {
   pitch: 1.1,
   wakeWord: true,
   wakeWords: '',
+  camEnabled: true,
+  camFollow: true,
+  camWake: true,
+  camWave: true,
   convMode: true,
   subtitles: true,
   clock: true,
@@ -423,8 +453,9 @@ function blink() {
 })();
 
 let pointerGazeUntil = 0;
+let faceGazeUntil = 0;       // mientras la cámara ve una cara, la mirada la controla el seguimiento
 (function gazeLoop() {
-  if ((state === 'idle' || state === 'speaking') && Date.now() > pointerGazeUntil) {
+  if ((state === 'idle' || state === 'speaking') && Date.now() > pointerGazeUntil && Date.now() > faceGazeUntil) {
     const r = Math.random();
     if (r < 0.45) setGaze(0, 0);
     else setGaze((Math.random() * 2 - 1) * 5, (Math.random() * 2 - 1) * 4);
@@ -434,7 +465,7 @@ let pointerGazeUntil = 0;
 
 // Los ojos siguen el dedo cuando se mueve por la pantalla
 window.addEventListener('pointermove', (e) => {
-  if (state !== 'idle') return;
+  if (state !== 'idle' || Date.now() < faceGazeUntil) return;
   const x = (e.clientX / innerWidth - 0.5) * 12;
   const y = (e.clientY / innerHeight - 0.5) * 10;
   setGaze(x, y);
@@ -752,6 +783,208 @@ function startWake() {
 document.addEventListener('visibilitychange', wakeSync);
 
 /* =========================================================
+   Cámara y visión (MediaPipe, procesado dentro del móvil)
+   ========================================================= */
+const MP_BASE = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@1.3.0';
+const FACE_MODELS = [
+  'https://huggingface.co/litert-community/MediaPipe-FaceDetector-BlazeFace-Short-Range/resolve/main/blaze_face_short_range.tflite',
+  'https://storage.googleapis.com/mediapipe-models/face_detector/blaze_face_short_range/float16/1/blaze_face_short_range.tflite',
+];
+const GESTURE_MODELS = [
+  'https://huggingface.co/litert-community/MediaPipe-GestureRecognizer/resolve/main/gesture_recognizer.task',
+  'https://storage.googleapis.com/mediapipe-models/gesture_recognizer/gesture_recognizer/float16/1/gesture_recognizer.task',
+];
+
+const cam = {
+  stream: null, starting: false, face: null, gest: null, loading: false, timer: null,
+  present: false, seen: 0, lastFaceAt: 0, gx: 0, gy: 0, closeCooldown: 0,
+  wave: [], waveCooldown: 0, hold: { name: '', count: 0 }, gestCooldown: 0,
+};
+const pick = (arr) => arr[Math.floor(Math.random() * arr.length)];
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+
+async function camStart() {
+  if (!cfg.camEnabled || cam.stream || cam.starting) return;
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) return;
+  cam.starting = true;
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({
+      video: { facingMode: 'user', width: { ideal: 640 }, height: { ideal: 480 }, frameRate: { ideal: 15 } },
+      audio: false,
+    });
+    if (!cfg.camEnabled) { stream.getTracks().forEach((t) => t.stop()); return; }
+    cam.stream = stream;
+    const v = $('#camVideo');
+    v.srcObject = stream;
+    await v.play().catch(() => {});
+    loadVision();
+    camLoop();
+  } catch (e) {
+    showSubs('', e && e.name === 'NotAllowedError'
+      ? 'No tengo permiso para usar la cámara. Puedes darlo desde el candado de la barra de direcciones.'
+      : 'No pude encender la cámara.');
+  } finally { cam.starting = false; }
+}
+function camStop() {
+  clearTimeout(cam.timer); cam.timer = null;
+  if (cam.stream) { cam.stream.getTracks().forEach((t) => t.stop()); cam.stream = null; }
+  $('#camVideo').srcObject = null;
+  cam.present = false; cam.seen = 0; faceGazeUntil = 0;
+}
+
+async function loadVision() {
+  if (cam.face || cam.loading || !(cfg.camFollow || cfg.camWake || cfg.camWave)) return;
+  cam.loading = true;
+  try {
+    const mp = await import(MP_BASE + '/vision_bundle.mjs');
+    const files = await mp.FilesetResolver.forVisionTasks(MP_BASE + '/wasm');
+    // Prueba cada URL del modelo, primero con GPU y si falla con CPU
+    const make = async (Cls, urls, extra) => {
+      let lastErr;
+      for (const url of urls) for (const delegate of ['GPU', 'CPU']) {
+        try {
+          return await Cls.createFromOptions(files, { baseOptions: { modelAssetPath: url, delegate }, runningMode: 'VIDEO', ...extra });
+        } catch (e) { lastErr = e; }
+      }
+      throw lastErr;
+    };
+    cam.face = await make(mp.FaceDetector, FACE_MODELS, { minDetectionConfidence: 0.5 });
+    cam.gest = await make(mp.GestureRecognizer, GESTURE_MODELS, { numHands: 1 });
+  } catch (e) {
+    console.warn('Visión no disponible:', e);
+  } finally { cam.loading = false; }
+}
+
+function camLoop() {
+  clearTimeout(cam.timer);
+  if (!cam.stream) return;
+  let delay = 120;
+  try { delay = camTick(); } catch (e) { console.warn(e); delay = 1000; }
+  cam.timer = setTimeout(camLoop, delay);
+}
+function camTick() {
+  const v = $('#camVideo');
+  if (v.readyState < 2 || document.visibilityState !== 'visible') return 400;
+  const sleeping = state === 'sleep';
+  if (sleeping && !cfg.camWake) return 1000;           // dormido y sin "despertar al verte": casi en pausa
+  const now = performance.now();
+  if (cam.face && (cfg.camFollow || cfg.camWake)) {
+    const r = cam.face.detectForVideo(v, now);
+    handleFaces((r && r.detections) || [], v);
+  }
+  if (cam.gest && cfg.camWave && state === 'idle') {
+    const g = cam.gest.recognizeForVideo(v, now);
+    handleGestures(g);
+  }
+  return sleeping ? 500 : 120;                         // ~8 imágenes por segundo despierto, 2 dormido
+}
+
+function handleFaces(dets, v) {
+  if (!dets.length) {
+    cam.seen = 0;
+    if (cam.present && performance.now() - cam.lastFaceAt > 2500) cam.present = false;
+    return;
+  }
+  // La cara más grande es la persona más cercana
+  const d = dets.reduce((a, b) => (a.boundingBox.width * a.boundingBox.height >= b.boundingBox.width * b.boundingBox.height ? a : b));
+  const bb = d.boundingBox, W = v.videoWidth || 640, H = v.videoHeight || 480;
+  const cx = (bb.originX + bb.width / 2) / W;
+  const cy = (bb.originY + bb.height / 2) / H;
+  cam.lastFaceAt = performance.now();
+  cam.seen++;
+  if (!cam.present && cam.seen >= 3) { cam.present = true; onPresence(); }
+  if (cam.present) touch();                            // mientras estás delante no se duerme
+
+  if (cfg.camFollow && (state === 'idle' || state === 'listening' || state === 'speaking')) {
+    // La imagen de la cámara frontal no está en espejo: si estás a su izquierda, apareces a la derecha
+    const tx = (0.5 - cx) * 14, ty = (cy - 0.45) * 11;
+    cam.gx += (tx - cam.gx) * 0.35;
+    cam.gy += (ty - cam.gy) * 0.35;
+    setGaze(clamp(cam.gx, -7, 7).toFixed(2), clamp(cam.gy, -5, 5).toFixed(2));
+    faceGazeUntil = Date.now() + 1500;
+  }
+  // Muy cerca de la cámara: se sorprende (como mucho cada 20 s)
+  if (bb.width / W > 0.55 && state === 'idle' && emo === 'neutral' && Date.now() > cam.closeCooldown) {
+    cam.closeCooldown = Date.now() + 20000;
+    setEmo('surprised', 1500);
+  }
+}
+
+function onPresence() {
+  if (state === 'sleep' && cfg.camWake) {
+    setState('idle'); setGaze(0, 0); blink();
+    sayLocal(pick(['¡Hola! Qué bueno verte.', '¡Ey, hola de nuevo!', '¡Hola! ¿Me necesitabas?', '¡Uy, estaba durmiendo! Hola.']), 'happy');
+  }
+}
+
+// Saludo: palma abierta moviéndose de lado a lado
+function isWave(pts) {
+  let changes = 0, dir = 0, ext = pts[0].x;
+  for (const p of pts) {
+    const dx = p.x - ext;
+    if (dir >= 0 && dx < -0.04) { if (dir === 1) changes++; dir = -1; ext = p.x; }
+    else if (dir <= 0 && dx > 0.04) { if (dir === -1) changes++; dir = 1; ext = p.x; }
+    else if ((dir === 1 && p.x > ext) || (dir === -1 && p.x < ext)) ext = p.x;
+  }
+  return changes >= 2;
+}
+function handleGestures(g) {
+  const t = Date.now();
+  const top = g && g.gestures && g.gestures[0] && g.gestures[0][0];
+  const lm = g && g.landmarks && g.landmarks[0];
+  const name = top && top.score > 0.6 ? top.categoryName : 'None';
+
+  if (name === 'Open_Palm' && lm) cam.wave.push({ t, x: lm[0].x });
+  cam.wave = cam.wave.filter((p) => t - p.t < 1600);
+  if (cam.wave.length >= 5 && t > cam.waveCooldown && isWave(cam.wave)) {
+    cam.wave = []; cam.waveCooldown = t + 6000;
+    sayLocal(pick(['¡Hola! ¿Qué tal?', '¡Hola, hola! ¿En qué te ayudo?', '¡Ey, hola! Qué alegría verte.']), 'happy', true);
+    return;
+  }
+
+  // Otros gestos: hay que mantenerlos un momento
+  const REACT = ['Thumb_Up', 'Thumb_Down', 'Victory', 'ILoveYou'];
+  if (REACT.includes(name)) {
+    cam.hold = cam.hold.name === name ? { name, count: cam.hold.count + 1 } : { name, count: 1 };
+    if (cam.hold.count === 4 && t > cam.gestCooldown) {
+      cam.gestCooldown = t + 5000;
+      if (name === 'Thumb_Up') { setEmo('happy', 2500); blink(); }
+      else if (name === 'Thumb_Down') setEmo('sad', 2500);
+      else if (name === 'Victory') sayLocal(pick(['¡Paz y amor!', '¡Victoria!']), 'happy');
+      else if (name === 'ILoveYou') sayLocal('¡Ay, yo también te quiero!', 'happy');
+    }
+  } else cam.hold = { name: '', count: 0 };
+}
+
+// Foto para "¿qué es esto?"
+function snapshot() {
+  const v = $('#camVideo');
+  if (!cam.stream || v.readyState < 2 || !v.videoWidth) return null;
+  const s = Math.min(1, 768 / Math.max(v.videoWidth, v.videoHeight));
+  const c = document.createElement('canvas');
+  c.width = Math.round(v.videoWidth * s); c.height = Math.round(v.videoHeight * s);
+  c.getContext('2d').drawImage(v, 0, 0, c.width, c.height);
+  const url = c.toDataURL('image/jpeg', 0.82);
+  const fl = $('#flash'); fl.classList.remove('go'); void fl.offsetWidth; fl.classList.add('go');
+  const shot = $('#shot'); shot.src = url; shot.classList.add('show');
+  setTimeout(() => shot.classList.remove('show'), 5000);
+  return { mimeType: 'image/jpeg', data: url.split(',')[1], url };
+}
+const VISION_RE = new RegExp('\\b(' + [
+  'que es esto', 'que es eso', 'que ves', 'que estas viendo', 'que tengo (aqui|aca|en la mano)',
+  'que te estoy (mostrando|ensenando)', 'mira esto', 'mira lo que', 'mirame', 'lee (esto|esta|lo que)',
+  'que dice (esto|aqui|aca|el cartel|la etiqueta|este)', 'como me veo', 'como estoy', 'describe lo que',
+  'reconoces esto', 'sabes que es', 'de que color es', 'cuantos dedos', 'que hay delante', 'quien soy',
+].join('|') + ')\\b');
+function wantsVision(text) { return VISION_RE.test(norm(text)); }
+
+// Frases propias (saludos) dichas con la cara y la voz del asistente
+function sayLocal(text, emotion, thenListen) {
+  if (state !== 'idle' && state !== 'sleep') return;
+  return speakReply(text, emotion, thenListen);
+}
+
+/* =========================================================
    Cerebro: llamada a la IA
    ========================================================= */
 let history = [];          // [{role:'user'|'assistant', text}]
@@ -769,6 +1002,8 @@ function systemPrompt() {
     'No uses markdown, listas, viñetas, emojis, tablas ni símbolos raros. Escribe los números y unidades como se dirían en voz alta.',
     'Empieza SIEMPRE tu respuesta con una sola etiqueta de emoción entre corchetes que refleje cómo te sientes al responder: ' +
       '[neutral], [feliz], [triste], [sorprendido] o [pensativo]. Después de la etiqueta, la respuesta normal.',
+    'Tienes una cámara frontal. Cuando un mensaje incluye una imagen, es lo que ves con tu cámara en este momento: ' +
+      'coméntalo con naturalidad, como si lo vieras con tus propios ojos (no digas "en la imagen"), en 1 a 3 frases.',
     `Fecha y hora actuales: ${fecha}, ${hora}.`,
   ].join('\n');
 }
@@ -786,7 +1021,9 @@ async function askGemini(signal) {
     systemInstruction: { parts: [{ text: systemPrompt() }] },
     contents: history.slice(-MAX_TURNS).map((m) => ({
       role: m.role === 'assistant' ? 'model' : 'user',
-      parts: [{ text: m.text }],
+      parts: m.image
+        ? [{ inlineData: { mimeType: m.image.mimeType, data: m.image.data } }, { text: apiText(m) }]
+        : [{ text: apiText(m) }],
     })),
   };
   const r = await fetch(url, {
@@ -818,7 +1055,12 @@ async function askOpenAI(signal) {
     body: JSON.stringify({
       model: cfg.openaiModel.trim(),
       messages: [{ role: 'system', content: systemPrompt() },
-        ...history.slice(-MAX_TURNS).map((m) => ({ role: m.role, content: m.text }))],
+        ...history.slice(-MAX_TURNS).map((m) => ({
+          role: m.role,
+          content: m.image
+            ? [{ type: 'text', text: apiText(m) }, { type: 'image_url', image_url: { url: m.image.url } }]
+            : apiText(m),
+        }))],
     }),
   });
   if (!r.ok) throw new ApiError(r.status, await errorMessage(r));
@@ -827,6 +1069,11 @@ async function askOpenAI(signal) {
   text = text.replace(/<think>[\s\S]*?<\/think>/g, '').trim();   // modelos que "piensan" en voz alta
   if (!text) throw new ApiError(200, 'Respuesta vacía');
   return text;
+}
+
+// Texto que se envía a la IA (con una nota si pidió mirar pero la cámara no está disponible)
+function apiText(m) {
+  return m.noCam ? m.text + '\n(Nota del sistema: el usuario quiere que mires algo, pero la cámara está desactivada o sin permiso.)' : m.text;
 }
 
 async function errorMessage(r) {
@@ -861,9 +1108,17 @@ function parseEmotion(text) {
 
 async function handleUser(text) {
   touch();
-  history.push({ role: 'user', text });
+  const msg = { role: 'user', text };
+  if (wantsVision(text)) {
+    if (cfg.camEnabled && cam.stream) {
+      setGaze(0, 0); setEmo('surprised');
+      msg.image = snapshot();
+    }
+    if (!msg.image) msg.noCam = true;
+  }
+  history.push(msg);
   showSubs(text, '', true);
-  setEmo('neutral');
+  if (!msg.image) setEmo('neutral');
   setState('thinking');
   aborter = new AbortController();
   let raw;
@@ -877,9 +1132,17 @@ async function handleUser(text) {
   } finally { aborter = null; }
 
   const { emo: emotion, text: reply } = parseEmotion(raw);
+  delete msg.image;                   // la foto solo se envía una vez: no se guarda en la memoria
+  msg.noCam = false;
   history.push({ role: 'assistant', text: reply });
   if (history.length > MAX_TURNS * 2) history = history.slice(-MAX_TURNS * 2);
 
+  await speakReply(reply, emotion, true);
+}
+
+// Habla con la cara animada; si thenListen y el modo conversación están activos, vuelve a escuchar
+async function speakReply(reply, emotion, thenListen) {
+  stopWake();
   setEmo(emotion);
   setState('speaking');
   showSubs(undefined, reply, true);
@@ -890,7 +1153,9 @@ async function handleUser(text) {
   setState('idle');
   setEmo(emotion, 3500);
   showSubs();                         // empieza la cuenta atrás para ocultar subtítulos
-  if (cfg.convMode && SR && !$('#settings').classList.contains('open')) setTimeout(() => { if (state === 'idle') listen(); }, 350);
+  if (thenListen && cfg.convMode && SR && !$('#settings').classList.contains('open')) {
+    setTimeout(() => { if (state === 'idle') listen(); }, 350);
+  }
 }
 
 function showError(msg) {
@@ -943,7 +1208,7 @@ $('#typeBar').addEventListener('submit', (e) => {
    Ajustes
    ========================================================= */
 const FIELDS = ['provider', 'geminiKey', 'geminiModel', 'geminiCustom', 'baseUrl', 'openaiKey', 'openaiModel',
-  'name', 'personality', 'lang', 'voiceURI', 'rate', 'pitch', 'wakeWord', 'wakeWords', 'convMode', 'subtitles', 'clock', 'color', 'sleepMin'];
+  'name', 'personality', 'lang', 'voiceURI', 'rate', 'pitch', 'wakeWord', 'wakeWords', 'camEnabled', 'camFollow', 'camWake', 'camWave', 'convMode', 'subtitles', 'clock', 'color', 'sleepMin'];
 const fieldEl = (k) => $('#s_' + (k === 'voiceURI' ? 'voice' : k));
 
 function fillSettings() {
@@ -979,6 +1244,8 @@ function applyConfig() {
   $('#clock').style.display = cfg.clock ? '' : 'none';
   if (!cfg.subtitles) $('#subs').classList.add('hidden');
   tickClock();
+  if (cfg.camEnabled) { if (cam.stream) loadVision(); else camStart(); }
+  else camStop();
 }
 function openSettings() {
   stopListening(); stopSpeaking();
@@ -1020,7 +1287,8 @@ if (cfg.provider === 'gemini' && !cfg.geminiKey) {
   wakeSync();
 }
 // Para depurar desde la consola: window.asistente.setState('speaking') etc.
-window.asistente = { setState, setEmo, setGaze, startMouth, stopMouth, handleUser, findWake, get history() { return history; } };
+window.asistente = { setState, setEmo, setGaze, startMouth, stopMouth, handleUser, findWake, wantsVision, isWave, handleGestures, handleFaces, cam,
+  get history() { return history; } };
 </script>
 </body>
 </html>
