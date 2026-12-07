@@ -1012,10 +1012,41 @@ class ApiError extends Error {
   constructor(status, msg) { super(msg || ('HTTP ' + status)); this.status = status; }
 }
 
+// Modelos gratuitos de respaldo si el elegido está saturado o sin cupo
+const GEMINI_FALLBACKS = ['gemini-3.5-flash-lite', 'gemini-3.1-flash-lite', 'gemini-3.8-flash'];
+const sleepMs = (ms, signal) => new Promise((res, rej) => {
+  const t = setTimeout(res, ms);
+  if (signal) signal.addEventListener('abort', () => { clearTimeout(t); rej(new DOMException('Abortado', 'AbortError')); }, { once: true });
+});
+
 async function askGemini(signal) {
   const key = cfg.geminiKey.trim();
   if (!key) throw new ApiError(0, 'NO_KEY');
-  const model = cfg.geminiModel === 'custom' ? cfg.geminiCustom.trim() : cfg.geminiModel;
+  const chosen = cfg.geminiModel === 'custom' ? cfg.geminiCustom.trim() : cfg.geminiModel;
+  const models = [chosen, ...GEMINI_FALLBACKS.filter((m) => m !== chosen)];
+  let lastErr;
+  for (const model of models) {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const text = await askGeminiModel(model, key, signal);
+        if (model !== chosen) console.info(`Gemini: respondió el modelo de respaldo ${model}`);
+        return text;
+      } catch (e) {
+        lastErr = e;
+        if (e.name === 'AbortError') throw e;
+        const overloaded = e.status >= 500;
+        const noQuota = e.status === 429;
+        const noModel = e.status === 404;
+        if (overloaded && attempt === 0) { await sleepMs(1200, signal); continue; }  // un reintento
+        if (overloaded || noQuota || noModel) break;                                 // probar otro modelo
+        throw e;                                                                     // clave mala, etc.
+      }
+    }
+  }
+  throw lastErr;
+}
+
+async function askGeminiModel(model, key, signal) {
   const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
   const payload = {
     systemInstruction: { parts: [{ text: systemPrompt() }] },
@@ -1088,7 +1119,7 @@ function friendlyError(e) {
   if (e.status === 401 || e.status === 403) return 'El proveedor rechazó la clave de API. Revísala en ajustes.';
   if (e.status === 404) return 'No encuentro ese modelo. Elige otro en ajustes.';
   if (e.status === 429) return 'He llegado al límite gratuito por ahora. Prueba en un rato.';
-  if (e.status >= 500) return 'El servicio de IA tiene problemas ahora mismo. Prueba en un momento.';
+  if (e.status >= 500) return 'Los servidores de Gemini están saturados ahora mismo. Prueba en un momento.';
   if (e instanceof TypeError) return 'No pude conectar con la IA. ¿Hay internet?';
   return 'Error: ' + e.message;
 }
@@ -1127,7 +1158,8 @@ async function handleUser(text) {
   } catch (e) {
     history.pop();                // la pregunta no obtuvo respuesta: no la guardamos
     const msg = friendlyError(e);
-    if (msg) showError(msg); else setState('idle');
+    const detail = e.status ? `Detalle técnico: ${e.status} · ${String(e.message).slice(0, 160)}` : '';
+    if (msg) showError(msg, detail); else setState('idle');
     return;
   } finally { aborter = null; }
 
@@ -1158,10 +1190,10 @@ async function speakReply(reply, emotion, thenListen) {
   }
 }
 
-function showError(msg) {
+function showError(msg, detail) {
   setEmo('sad');
   setState('error');
-  showSubs(undefined, msg);
+  showSubs(detail || '', msg);
   speak(msg).then(() => { if (state === 'error') { setState('idle'); setEmo('neutral'); } });
 }
 
