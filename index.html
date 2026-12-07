@@ -106,6 +106,14 @@
 
   /* Cámara: vídeo oculto (no se muestra, solo se analiza), flash y miniatura de la foto */
   #camVideo { position: fixed; left: 0; top: 0; width: 2px; height: 2px; opacity: 0; pointer-events: none; }
+  #camVideo.preview {
+    left: 3vmin; top: auto; bottom: 9vmin; width: 30vmin; height: auto; opacity: .9; z-index: 3;
+    transform: scaleX(-1); border-radius: 2vmin; border: .4vmin solid var(--c);
+  }
+  #diagBox {
+    white-space: pre-wrap; font: 13px/1.5 ui-monospace, Consolas, monospace; color: #c5d0d8;
+    background: #05080a; border: 1px solid #2a3238; border-radius: 10px; padding: 10px 12px; margin: 8px 0 12px;
+  }
   #flash { position: fixed; inset: 0; background: #fff; opacity: 0; pointer-events: none; z-index: 4; }
   #flash.go { animation: flash .55s ease-out; }
   @keyframes flash { 0% { opacity: .75; } 100% { opacity: 0; } }
@@ -143,6 +151,15 @@
   body.emo-surprised .eye { border-radius: 50%; transform: scale(1.12); }
   body.emo-surprised:not(.state-speaking) .m { width: 40%; height: 55%; border: 1vmin solid var(--c); border-radius: 50%; }
   body.emo-thinking .eye { height: 72%; }
+  body.emo-dizzy .eye {
+    width: 78%; height: auto; aspect-ratio: 1; background: transparent;
+    border-width: 1.8vmin; border-right-color: transparent; border-radius: 50%;
+    box-shadow: none; filter: drop-shadow(0 0 1.5vmin var(--glow));
+    animation: spin .7s linear infinite;
+  }
+  body.emo-dizzy .eyewrap.r .eye { animation-direction: reverse; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  body.emo-dizzy:not(.state-speaking) .m { border-radius: 0; height: 10%; transform: rotate(-8deg); }
   body.state-error { --c: #ff5f6d; }
   body.state-error .eye { height: 55%; }
   body.state-error .m { border-bottom-color: transparent; border-top-color: var(--c); border-radius: 50% 50% 0 0 / 100% 100% 0 0; transform: translateY(40%); }
@@ -247,7 +264,7 @@
 
 <div id="settings">
   <div class="panel">
-    <h2>Ajustes</h2>
+    <h2>Ajustes <small style="font-size:13px;color:#8a9aa6;font-weight:400">· versión 5 (diagnóstico + movimiento)</small></h2>
     <p class="hint">Se guardan solo en este dispositivo. La clave de API nunca sale del móvil salvo para hablar con el proveedor de IA.</p>
 
     <fieldset id="provBox">
@@ -331,6 +348,7 @@
       <label class="check"><input id="s_camFollow" type="checkbox"> Seguirte con la mirada</label>
       <label class="check"><input id="s_camWake" type="checkbox"> Despertarse al verte</label>
       <label class="check"><input id="s_camWave" type="checkbox"> Responder a saludos y gestos con la mano</label>
+      <label class="check"><input id="s_camPreview" type="checkbox"> Ver la cámara en una esquina (para comprobar que funciona)</label>
       <p class="hint">Para que mire algo, di «¿qué es esto?», «mira esto» o «lee esto» mientras se lo enseñas a la cámara.
         El seguimiento y los gestos se procesan solo en el móvil; únicamente la foto de «¿qué es esto?» se envía a la IA.</p>
     </fieldset>
@@ -350,6 +368,12 @@
       <label>Dormirse tras (minutos sin uso)
         <input id="s_sleepMin" type="text" inputmode="numeric">
       </label>
+    </fieldset>
+
+    <fieldset>
+      <legend>DIAGNÓSTICO</legend>
+      <p class="hint">Estado en directo de cada parte. Si algo no funciona, haz una captura de esto.</p>
+      <div id="diagBox">…</div>
     </fieldset>
 
     <div class="buttons">
@@ -390,6 +414,7 @@ const DEFAULTS = {
   camFollow: true,
   camWake: true,
   camWave: true,
+  camPreview: false,
   convMode: true,
   subtitles: true,
   clock: true,
@@ -412,6 +437,13 @@ function saveConfig() {
 const $ = (s) => document.querySelector(s);
 const body = document.body;
 const root = document.documentElement;
+
+// Estado de cada parte, visible en Ajustes → Diagnóstico
+const diag = {
+  cam: 'apagada', vision: 'sin cargar', faces: '-',
+  wake: 'apagada', wakeErr: '-', wakeHeard: '-', wakeRestarts: 0,
+  listenErr: '-', motion: 'sin datos', motionMax: 0,
+};
 
 /* =========================================================
    Cara: estados, emociones, parpadeo, mirada
@@ -649,7 +681,7 @@ function listen(retry) {
     }
     showSubs(finalText + interim, '', true);
   };
-  rec.onerror = (e) => { error = e.error; };
+  rec.onerror = (e) => { error = e.error; diag.listenErr = e.error; };
   rec.onend = () => {
     rec = null;
     const text = finalText.trim();
@@ -734,6 +766,8 @@ function stopWake() {
   clearTimeout(wakeTimer); wakeTimer = null;
   body.classList.remove('heard');
   $('#wakeDot').classList.remove('on');
+  diag.wake = !cfg.wakeWord ? 'desactivada en ajustes' : !SR ? 'el navegador no reconoce voz'
+    : wakeBlocked ? 'bloqueada por el navegador (toca la pantalla)' : 'en pausa (ocupado)';
   if (!wakeRec) return;
   const r = wakeRec; wakeRec = null;
   r.onresult = r.onerror = r.onend = null;
@@ -752,6 +786,7 @@ function startWake() {
   r.onresult = (e) => {
     for (let i = e.resultIndex; i < e.results.length; i++) {
       const res = e.results[i];
+      diag.wakeHeard = '«' + res[0].transcript.trim() + '»';
       for (let a = 0; a < res.length; a++) {
         const hit = findWake(res[a].transcript);
         if (!hit) continue;
@@ -766,19 +801,22 @@ function startWake() {
     }
   };
   r.onerror = (e) => {
+    diag.wakeErr = e.error;
     if (e.error === 'not-allowed' || e.error === 'service-not-allowed') wakeBlocked = true;
   };
   r.onend = () => {
     if (wakeRec !== r) return;
     wakeRec = null;
+    diag.wakeRestarts++;
+    diag.wake = wakeBlocked ? 'bloqueada por el navegador (toca la pantalla)' : 'reiniciando…';
     body.classList.remove('heard');
     $('#wakeDot').classList.remove('on');
     // Android corta la escucha tras un silencio: la reanudamos. Si falla en bucle, esperamos más.
     wakeFails = Date.now() - wakeStartedAt < 1500 ? wakeFails + 1 : 0;
     if (wakeAllowed()) scheduleWake(wakeFails >= 5 ? 8000 : 250);
   };
-  try { r.start(); $('#wakeDot').classList.add('on'); }
-  catch { wakeRec = null; scheduleWake(2000); }
+  try { r.start(); $('#wakeDot').classList.add('on'); diag.wake = 'escuchando su nombre'; }
+  catch (e) { wakeRec = null; diag.wake = 'no pudo arrancar: ' + e.message; scheduleWake(2000); }
 }
 document.addEventListener('visibilitychange', wakeSync);
 
@@ -805,8 +843,9 @@ const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
 
 async function camStart() {
   if (!cfg.camEnabled || cam.stream || cam.starting) return;
-  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) return;
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) { diag.cam = 'el navegador no da acceso a la cámara'; return; }
   cam.starting = true;
+  diag.cam = 'pidiendo permiso…';
   try {
     const stream = await navigator.mediaDevices.getUserMedia({
       video: { facingMode: 'user', width: { ideal: 640 }, height: { ideal: 480 }, frameRate: { ideal: 15 } },
@@ -816,10 +855,14 @@ async function camStart() {
     cam.stream = stream;
     const v = $('#camVideo');
     v.srcObject = stream;
-    await v.play().catch(() => {});
+    await v.play().catch((e) => { diag.cam = 'el vídeo no arranca: ' + e.message; });
+    const s = stream.getVideoTracks()[0].getSettings();
+    diag.cam = `encendida (${s.width || '?'}×${s.height || '?'})`;
+    v.classList.toggle('preview', !!cfg.camPreview);
     loadVision();
     camLoop();
   } catch (e) {
+    diag.cam = 'error: ' + (e && (e.name + ' ' + e.message));
     showSubs('', e && e.name === 'NotAllowedError'
       ? 'No tengo permiso para usar la cámara. Puedes darlo desde el candado de la barra de direcciones.'
       : 'No pude encender la cámara.');
@@ -829,29 +872,38 @@ function camStop() {
   clearTimeout(cam.timer); cam.timer = null;
   if (cam.stream) { cam.stream.getTracks().forEach((t) => t.stop()); cam.stream = null; }
   $('#camVideo').srcObject = null;
+  $('#camVideo').classList.remove('preview');
   cam.present = false; cam.seen = 0; faceGazeUntil = 0;
+  diag.cam = cfg.camEnabled ? 'apagada' : 'desactivada en ajustes';
 }
 
 async function loadVision() {
   if (cam.face || cam.loading || !(cfg.camFollow || cfg.camWake || cfg.camWave)) return;
   cam.loading = true;
+  const used = [];
   try {
+    diag.vision = 'descargando MediaPipe…';
     const mp = await import(MP_BASE + '/vision_bundle.mjs');
     const files = await mp.FilesetResolver.forVisionTasks(MP_BASE + '/wasm');
     // Prueba cada URL del modelo, primero con GPU y si falla con CPU
-    const make = async (Cls, urls, extra) => {
+    const make = async (label, Cls, urls, extra) => {
       let lastErr;
       for (const url of urls) for (const delegate of ['GPU', 'CPU']) {
         try {
-          return await Cls.createFromOptions(files, { baseOptions: { modelAssetPath: url, delegate }, runningMode: 'VIDEO', ...extra });
+          diag.vision = `cargando modelo de ${label} (${delegate})…`;
+          const task = await Cls.createFromOptions(files, { baseOptions: { modelAssetPath: url, delegate }, runningMode: 'VIDEO', ...extra });
+          used.push(`${label}: ${delegate}`);
+          return task;
         } catch (e) { lastErr = e; }
       }
-      throw lastErr;
+      throw new Error(`modelo de ${label}: ${lastErr && lastErr.message}`);
     };
-    cam.face = await make(mp.FaceDetector, FACE_MODELS, { minDetectionConfidence: 0.5 });
-    cam.gest = await make(mp.GestureRecognizer, GESTURE_MODELS, { numHands: 1 });
+    cam.face = await make('caras', mp.FaceDetector, FACE_MODELS, { minDetectionConfidence: 0.5 });
+    cam.gest = await make('gestos', mp.GestureRecognizer, GESTURE_MODELS, { numHands: 1 });
+    diag.vision = 'lista (' + used.join(', ') + ')';
   } catch (e) {
     console.warn('Visión no disponible:', e);
+    diag.vision = 'error: ' + (e && e.message) + (used.length ? ' · cargado: ' + used.join(', ') : '');
   } finally { cam.loading = false; }
 }
 
@@ -859,7 +911,7 @@ function camLoop() {
   clearTimeout(cam.timer);
   if (!cam.stream) return;
   let delay = 120;
-  try { delay = camTick(); } catch (e) { console.warn(e); delay = 1000; }
+  try { delay = camTick(); } catch (e) { console.warn(e); diag.vision = 'error al analizar: ' + e.message; delay = 1000; }
   cam.timer = setTimeout(camLoop, delay);
 }
 function camTick() {
@@ -880,6 +932,7 @@ function camTick() {
 }
 
 function handleFaces(dets, v) {
+  diag.faces = dets.length ? `${dets.length} (a las ${new Date().toLocaleTimeString()})` : (diag.faces.startsWith('0') ? diag.faces : '0 desde las ' + new Date().toLocaleTimeString());
   if (!dets.length) {
     cam.seen = 0;
     if (cam.present && performance.now() - cam.lastFaceAt > 2500) cam.present = false;
@@ -982,6 +1035,53 @@ function wantsVision(text) { return VISION_RE.test(norm(text)); }
 function sayLocal(text, emotion, thenListen) {
   if (state !== 'idle' && state !== 'sleep') return;
   return speakReply(text, emotion, thenListen);
+}
+
+/* =========================================================
+   Sensor de movimiento: sacudir = mareo, golpecito = sorpresa
+   ========================================================= */
+const motion = { peaks: [], above: false, shakeCooldown: 0, bumpCooldown: 0, events: 0, windowMax: 0 };
+window.addEventListener('devicemotion', (e) => {
+  let mag;
+  const a = e.acceleration;
+  if (a && a.x != null) mag = Math.hypot(a.x || 0, a.y || 0, a.z || 0);       // sin gravedad
+  else {
+    const g = e.accelerationIncludingGravity;
+    if (!g || g.x == null) return;
+    mag = Math.abs(Math.hypot(g.x || 0, g.y || 0, g.z || 0) - 9.81);            // restando la gravedad
+  }
+  motion.events++;
+  motion.windowMax = Math.max(motion.windowMax, mag);
+  const t = Date.now();
+
+  // Cuenta "picos": cada vez que la aceleración cruza el umbral hacia arriba
+  const isAbove = mag > 11;
+  if (isAbove && !motion.above) motion.peaks.push(t);
+  motion.above = isAbove;
+  motion.peaks = motion.peaks.filter((p) => t - p < 1200);
+
+  if (motion.peaks.length >= 3 && t > motion.shakeCooldown) {
+    motion.peaks = []; motion.shakeCooldown = t + 8000; motion.bumpCooldown = t + 3000;
+    onShake();
+  } else if (mag > 6 && t > motion.bumpCooldown && t > motion.shakeCooldown - 6000 && state === 'idle') {
+    motion.bumpCooldown = t + 4000;
+    setEmo('surprised', 1200); blink(); touch();
+  }
+});
+setInterval(() => {
+  diag.motion = motion.events ? `${motion.events} lecturas` : 'sin datos (el navegador no da el sensor)';
+  diag.motionMax = motion.windowMax.toFixed(1);
+  motion.windowMax = 0;
+}, 1000);
+
+function onShake() {
+  touch();
+  if (state === 'speaking' || state === 'error') stopSpeaking();
+  if (state === 'listening') stopListening();
+  if (state === 'thinking') return;
+  state = 'idle';            // se fuerza el reposo para poder hablar
+  setEmo('dizzy');
+  speakReply(pick(['¡Uy, uy, uy, que me mareo!', '¡Para, para, que me mareo!', '¡Wiii! Qué mareo.', '¡Todo me da vueltas!']), 'dizzy');
 }
 
 /* =========================================================
@@ -1240,7 +1340,7 @@ $('#typeBar').addEventListener('submit', (e) => {
    Ajustes
    ========================================================= */
 const FIELDS = ['provider', 'geminiKey', 'geminiModel', 'geminiCustom', 'baseUrl', 'openaiKey', 'openaiModel',
-  'name', 'personality', 'lang', 'voiceURI', 'rate', 'pitch', 'wakeWord', 'wakeWords', 'camEnabled', 'camFollow', 'camWake', 'camWave', 'convMode', 'subtitles', 'clock', 'color', 'sleepMin'];
+  'name', 'personality', 'lang', 'voiceURI', 'rate', 'pitch', 'wakeWord', 'wakeWords', 'camEnabled', 'camFollow', 'camWake', 'camWave', 'camPreview', 'convMode', 'subtitles', 'clock', 'color', 'sleepMin'];
 const fieldEl = (k) => $('#s_' + (k === 'voiceURI' ? 'voice' : k));
 
 function fillSettings() {
@@ -1278,6 +1378,7 @@ function applyConfig() {
   tickClock();
   if (cfg.camEnabled) { if (cam.stream) loadVision(); else camStart(); }
   else camStop();
+  $('#camVideo').classList.toggle('preview', !!(cfg.camPreview && cam.stream));
 }
 function openSettings() {
   stopListening(); stopSpeaking();
@@ -1285,8 +1386,28 @@ function openSettings() {
   fillSettings();
   $('#settings').classList.add('open');
   stopWake();
+  renderDiag();
+  diagTimer = setInterval(renderDiag, 700);
 }
-function closeSettings() { $('#settings').classList.remove('open'); wakeSync(); }
+function closeSettings() { $('#settings').classList.remove('open'); clearInterval(diagTimer); wakeSync(); }
+
+let diagTimer = null;
+function renderDiag() {
+  const secure = window.isSecureContext ? 'sí' : 'NO (micrófono y cámara no funcionarán)';
+  $('#diagBox').textContent = [
+    `Página segura (https): ${secure}`,
+    `Cámara: ${diag.cam}`,
+    `Visión (MediaPipe): ${diag.vision}`,
+    `Caras detectadas: ${diag.faces}`,
+    `Escucha de su nombre: ${diag.wake}`,
+    `   (con los ajustes abiertos se pausa; mira estos datos tras cerrarlos y volver)`,
+    `   último error: ${diag.wakeErr} · reinicios: ${diag.wakeRestarts}`,
+    `   lo último que oyó: ${diag.wakeHeard}`,
+    `Escuchar al tocar · último error: ${diag.listenErr}`,
+    `Movimiento: ${diag.motion} · máximo último segundo: ${diag.motionMax}`,
+    `Navegador: ${navigator.userAgent.replace(/^Mozilla\/5\.0 /, '').slice(0, 110)}`,
+  ].join('\n');
+}
 
 $('#btnSettings').addEventListener('click', (e) => { e.stopPropagation(); openSettings(); });
 $('#btnClose').addEventListener('click', closeSettings);
