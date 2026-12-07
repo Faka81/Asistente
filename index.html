@@ -94,7 +94,15 @@
   @keyframes zzz { 0% { opacity: 0; transform: translate(0, 2vmin) scale(.7); } 40% { opacity: .8; } 100% { opacity: 0; transform: translate(3vmin, -4vmin) scale(1.1); } }
 
   /* ---------- Estados ---------- */
-  body.state-listening .eye { transform: scale(1.1); }
+  body.state-listening .eye, body.heard .eye { transform: scale(1.1); }
+
+  /* Indicador de escucha de fondo (palabra de activación) */
+  #wakeDot {
+    position: fixed; left: max(3vmin, env(safe-area-inset-left)); bottom: max(3vmin, env(safe-area-inset-bottom));
+    width: 1.6vmin; height: 1.6vmin; min-width: 7px; min-height: 7px; border-radius: 50%;
+    background: var(--c); opacity: 0; transition: opacity .4s; pointer-events: none;
+  }
+  #wakeDot.on { opacity: .35; }
   body.state-listening .m { width: 45%; height: 45%; border: 1vmin solid var(--c); border-radius: 50%; }
 
   body.state-thinking .eye { height: 70%; }
@@ -206,6 +214,7 @@
 </div>
 
 <div id="clock"></div>
+<div id="wakeDot" title="Escuchando su nombre"></div>
 <div id="subs" class="hidden"><div class="you"></div><div class="bot"></div></div>
 
 <button class="corner" id="btnSettings" aria-label="Ajustes">
@@ -238,7 +247,7 @@
         <label>Clave de API de Gemini
           <input id="s_geminiKey" type="password" placeholder="AIza…" autocomplete="off">
         </label>
-        <p class="hint">Consíguela gratis en <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener">aistudio.google.com/apikey</a>.</p>
+        <p class="hint">Consíguela gratis en <a href="https://aistudio.google.com/" target="_blank" rel="noopener">aistudio.google.com</a> → icono de la llave (abajo a la izquierda) o Dashboard → API keys → Create API key.</p>
         <label>Modelo
           <select id="s_geminiModel">
             <option value="gemini-3.5-flash-lite">gemini-3.5-flash-lite · rápido (recomendado)</option>
@@ -302,6 +311,10 @@
 
     <fieldset>
       <legend>PANTALLA Y COMPORTAMIENTO</legend>
+      <label class="check"><input id="s_wakeWord" type="checkbox"> Activar con la voz: escucha de fondo y responde al oír su nombre</label>
+      <label>Palabras de activación (separadas por comas; vacío = su nombre)
+        <input id="s_wakeWords" type="text" placeholder="p. ej.: oye nova, hola nova">
+      </label>
       <label class="check"><input id="s_convMode" type="checkbox"> Modo conversación: vuelve a escuchar después de responder</label>
       <label class="check"><input id="s_subtitles" type="checkbox"> Mostrar subtítulos</label>
       <label class="check"><input id="s_clock" type="checkbox"> Mostrar reloj</label>
@@ -345,6 +358,8 @@ const DEFAULTS = {
   voiceURI: '',
   rate: 1.05,
   pitch: 1.1,
+  wakeWord: true,
+  wakeWords: '',
   convMode: true,
   subtitles: true,
   clock: true,
@@ -381,7 +396,8 @@ function setState(s) {
   body.classList.add('state-' + s);
   if (s === 'thinking') setGaze(5, -7);
   else if (s === 'listening') setGaze(0, 0);
-  touch();
+  if (s !== 'sleep') touch();
+  wakeSync();
 }
 function setEmo(e, holdMs) {
   emo = e;
@@ -580,9 +596,10 @@ function stopSpeaking() {
 const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
 let rec = null;
 
-function listen() {
+function listen(retry) {
   if (!SR) { openTypeBar(); showSubs('', 'Este navegador no reconoce voz. Puedes escribirme.'); return; }
   if (rec) return;
+  stopWake();
   stopSpeaking();
   setEmo('neutral');
   rec = new SR();
@@ -617,9 +634,122 @@ function listen() {
   };
 
   try { rec.start(); setState('listening'); showSubs('Te escucho…', '', true); }
-  catch { rec = null; setState('idle'); }
+  catch {
+    // Puede fallar si el micrófono aún lo está soltando la escucha de fondo: reintento una vez
+    rec = null;
+    if (!retry) setTimeout(() => listen(true), 350); else setState('idle');
+  }
 }
 function stopListening() { if (rec) try { rec.stop(); } catch {} }
+
+/* =========================================================
+   Palabra de activación: escucha de fondo en reposo
+   ========================================================= */
+let wakeRec = null;
+let wakeBlocked = false;     // permiso de micrófono denegado: se reintenta tras tocar la pantalla
+let wakeFails = 0;
+let wakeStartedAt = 0;
+let wakeTimer = null;
+
+function norm(s) {
+  return s.toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '')
+    .replace(/[^a-z0-9\s]/g, ' ').replace(/\s+/g, ' ').trim();
+}
+function lev(a, b) {
+  if (Math.abs(a.length - b.length) > 1) return 9;
+  const d = Array.from({ length: a.length + 1 }, (_, i) => [i]);
+  for (let j = 1; j <= b.length; j++) d[0][j] = j;
+  for (let i = 1; i <= a.length; i++)
+    for (let j = 1; j <= b.length; j++)
+      d[i][j] = Math.min(d[i - 1][j] + 1, d[i][j - 1] + 1, d[i - 1][j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+  return d[a.length][b.length];
+}
+function wakePhrases() {
+  const custom = (cfg.wakeWords || '').split(',').map(norm).filter(Boolean);
+  return custom.length ? custom : [norm(cfg.name)].filter(Boolean);
+}
+// Busca la palabra de activación (tolera una letra mal reconocida: "noba", "lova"…)
+// y devuelve lo que se dijo después, p. ej. "Nova, ¿qué hora es?" -> "¿qué hora es?"
+function findWake(text) {
+  const words = text.split(/\s+/).filter(Boolean);
+  const nw = words.map(norm);
+  for (const phrase of wakePhrases()) {
+    const pw = phrase.split(' ');
+    for (let i = 0; i + pw.length <= nw.length; i++) {
+      let ok = true;
+      for (let k = 0; k < pw.length; k++) {
+        const w = pw[k], c = nw[i + k];
+        if (!(c === w || (w.length >= 4 && lev(c, w) <= 1))) { ok = false; break; }
+      }
+      if (ok) return { rest: words.slice(i + pw.length).join(' ').replace(/^[\s,.:;!¡?¿-]+/, '').trim() };
+    }
+  }
+  return null;
+}
+
+function wakeAllowed() {
+  return cfg.wakeWord && SR && !wakeBlocked && !rec && document.visibilityState === 'visible'
+    && (state === 'idle' || state === 'sleep') && !$('#settings').classList.contains('open');
+}
+function wakeSync() {
+  if (wakeAllowed()) { if (!wakeRec && !wakeTimer) scheduleWake(200); }
+  else stopWake();
+}
+function scheduleWake(ms) {
+  clearTimeout(wakeTimer);
+  wakeTimer = setTimeout(() => { wakeTimer = null; startWake(); }, ms);
+}
+function stopWake() {
+  clearTimeout(wakeTimer); wakeTimer = null;
+  body.classList.remove('heard');
+  $('#wakeDot').classList.remove('on');
+  if (!wakeRec) return;
+  const r = wakeRec; wakeRec = null;
+  r.onresult = r.onerror = r.onend = null;
+  try { r.abort(); } catch {}
+}
+function startWake() {
+  if (wakeRec || !wakeAllowed()) return;
+  const r = new SR();
+  r.lang = cfg.lang;
+  r.continuous = true;
+  r.interimResults = true;
+  r.maxAlternatives = 3;
+  wakeRec = r;
+  wakeStartedAt = Date.now();
+
+  r.onresult = (e) => {
+    for (let i = e.resultIndex; i < e.results.length; i++) {
+      const res = e.results[i];
+      for (let a = 0; a < res.length; a++) {
+        const hit = findWake(res[a].transcript);
+        if (!hit) continue;
+        if (!res.isFinal) { body.classList.add('heard'); setGaze(0, 0); return; }  // ya lo oyó: abre los ojos
+        // Frase completa con el nombre
+        stopWake();
+        if (state === 'sleep') setState('idle');
+        if (hit.rest.length >= 2) handleUser(hit.rest);
+        else { blink(); setTimeout(() => listen(), 250); }
+        return;
+      }
+    }
+  };
+  r.onerror = (e) => {
+    if (e.error === 'not-allowed' || e.error === 'service-not-allowed') wakeBlocked = true;
+  };
+  r.onend = () => {
+    if (wakeRec !== r) return;
+    wakeRec = null;
+    body.classList.remove('heard');
+    $('#wakeDot').classList.remove('on');
+    // Android corta la escucha tras un silencio: la reanudamos. Si falla en bucle, esperamos más.
+    wakeFails = Date.now() - wakeStartedAt < 1500 ? wakeFails + 1 : 0;
+    if (wakeAllowed()) scheduleWake(wakeFails >= 5 ? 8000 : 250);
+  };
+  try { r.start(); $('#wakeDot').classList.add('on'); }
+  catch { wakeRec = null; scheduleWake(2000); }
+}
+document.addEventListener('visibilitychange', wakeSync);
 
 /* =========================================================
    Cerebro: llamada a la IA
@@ -777,8 +907,10 @@ let firstGesture = true;
 $('#stage').addEventListener('click', () => {
   if (firstGesture) { firstGesture = false; goFullscreen(); keepAwake(); }
   touch();
+  wakeBlocked = false;   // tras tocar, se puede volver a pedir el micrófono
+  stopWake();
   switch (state) {
-    case 'sleep': setState('idle'); setGaze(0, 0); blink(); break;
+    case 'sleep': setState('idle'); setGaze(0, 0); blink(); break;   // setState reactiva la escucha de fondo
     case 'listening': stopListening(); break;
     case 'speaking':
     case 'error': stopSpeaking(); setState('idle'); setEmo('neutral'); break;
@@ -811,7 +943,7 @@ $('#typeBar').addEventListener('submit', (e) => {
    Ajustes
    ========================================================= */
 const FIELDS = ['provider', 'geminiKey', 'geminiModel', 'geminiCustom', 'baseUrl', 'openaiKey', 'openaiModel',
-  'name', 'personality', 'lang', 'voiceURI', 'rate', 'pitch', 'convMode', 'subtitles', 'clock', 'color', 'sleepMin'];
+  'name', 'personality', 'lang', 'voiceURI', 'rate', 'pitch', 'wakeWord', 'wakeWords', 'convMode', 'subtitles', 'clock', 'color', 'sleepMin'];
 const fieldEl = (k) => $('#s_' + (k === 'voiceURI' ? 'voice' : k));
 
 function fillSettings() {
@@ -853,8 +985,9 @@ function openSettings() {
   if (state !== 'idle') { setState('idle'); setEmo('neutral'); }
   fillSettings();
   $('#settings').classList.add('open');
+  stopWake();
 }
-function closeSettings() { $('#settings').classList.remove('open'); }
+function closeSettings() { $('#settings').classList.remove('open'); wakeSync(); }
 
 $('#btnSettings').addEventListener('click', (e) => { e.stopPropagation(); openSettings(); });
 $('#btnClose').addEventListener('click', closeSettings);
@@ -881,10 +1014,13 @@ applyConfig();
 if (cfg.provider === 'gemini' && !cfg.geminiKey) {
   showSubs('', '¡Hola! Toca el engranaje de arriba a la derecha para darme una clave de API.', true);
 } else {
-  showSubs('', 'Toca la pantalla para hablar conmigo.');
+  showSubs('', cfg.wakeWord && SR
+    ? `Toca la pantalla o di «${cfg.name}» para hablar conmigo.`
+    : 'Toca la pantalla para hablar conmigo.');
+  wakeSync();
 }
 // Para depurar desde la consola: window.asistente.setState('speaking') etc.
-window.asistente = { setState, setEmo, setGaze, startMouth, stopMouth, handleUser, get history() { return history; } };
+window.asistente = { setState, setEmo, setGaze, startMouth, stopMouth, handleUser, findWake, get history() { return history; } };
 </script>
 </body>
 </html>
